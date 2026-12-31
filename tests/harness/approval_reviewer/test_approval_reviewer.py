@@ -30,7 +30,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import Model, ModelResolutionContext
+from pydantic_ai.models import Model, ModelRequestParameters, ModelResolutionContext
 from pydantic_ai.models.decision import (
     ChoiceAnswer,
     ChoiceQuestion,
@@ -1351,23 +1351,74 @@ class TestCheapModelDefault:
         assert result.output == 'done'
         assert thinking == expected
 
-    async def test_no_model_under_durable_execution_asks_for_an_explicit_model_before_any_request(self) -> None:
+    @pytest.mark.parametrize('route', ['direct', 'custom', 'fallback'])
+    async def test_durable_review_uses_worker_provider_and_replays_once(
+        self, monkeypatch: pytest.MonkeyPatch, request_capture: RequestCapture, route: str
+    ) -> None:
+        provider = OpenAIProvider(
+            api_key='test-key',
+            base_url='https://example.org/v1' if route == 'custom' else None,
+            http_client=request_capture.client,
+        )
+        outer = OpenAIResponsesModel('gpt-6.2-sol', provider=provider)
         requests: list[str] = []
 
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
-            requests.append('request')
-            return ModelResponse(parts=[TextPart('done')])
+        async def respond(
+            model: OpenAIResponsesModel,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> ModelResponse:
+            assert model.provider is provider
+            if tools := model_request_parameters.output_tools:
+                assert model_settings and model_settings.get('openai_store') is False
+                assert 'max_tokens' not in model_settings
+                requests.append(model.model_name)
+                return ModelResponse(parts=[ToolCallPart(tools[0].name, {'response': 'no'})])
+            if any(isinstance(m, ModelRequest) and isinstance(m.parts[0], ToolReturnPart) for m in messages):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[_danger()])
 
+        monkeypatch.setattr(OpenAIResponsesModel, 'request', respond)
+        journal: dict[str, object] = {}
+        for _ in range(2):
+            durability = SerializedContextDurability(isolated=True, journal=journal)
+            agent: Agent[None, str] = Agent(
+                FallbackModel(outer, TestModel()) if route == 'fallback' else outer,
+                name='cheap_durable',
+                deps_type=type(None),
+                capabilities=[ApprovalReviewer[None](question='Could this cause harm?', id='r'), durability],
+            )
+
+            @agent.tool_plain(requires_approval=True)
+            def danger(x: int) -> str:
+                return 'ran'
+
+            result = await agent.run(
+                'go', model_settings=OpenAIResponsesModelSettings(openai_store=False, max_tokens=500)
+            )
+            assert result.output == 'done'
+            assert result.usage.requests == 3
+            journal.update((name, value) for name, value in durability.results if name.endswith('.review'))
+            assert list(journal) == ['cheap_durable__capability__r.review']
+        assert requests == ['gpt-6-luna' if route == 'direct' else 'gpt-6.2-sol']
+
+    async def test_durable_review_does_not_record_inherited_headers(self) -> None:
+        durability = SerializedContextDurability()
         agent: Agent[None, str] = Agent(
-            FunctionModel(respond),
+            _outer_model(_danger()),
             name='cheap_durable',
             deps_type=type(None),
-            capabilities=[ApprovalReviewer[None](question='Could this cause harm?', id='r'), RecordingDurability()],
+            capabilities=[ApprovalReviewer[None](question='Could this cause harm?', id='r'), durability],
         )
 
+        @agent.tool_plain(requires_approval=True)
+        def danger(x: int) -> str:  # pragma: no cover
+            return 'ran'
+
         with pytest.raises(UserError, match='explicit `model`'):
-            await agent.run('go')
-        assert requests == []
+            await agent.run('go', model_settings=ModelSettings(extra_headers={'X-Private': 'private'}))
+        assert not any(name.endswith('.review') for name, _ in durability.calls)
 
     async def test_no_model_in_a_realtime_session_asks_for_an_explicit_model(self) -> None:
         agent = Agent(capabilities=[ApprovalReviewer[None](question='Could this cause harm?')], deps_type=type(None))

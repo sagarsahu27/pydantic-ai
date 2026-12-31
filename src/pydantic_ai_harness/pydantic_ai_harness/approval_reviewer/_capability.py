@@ -30,7 +30,7 @@ from pydantic_ai.tools import (
     matches_tool_selector,
 )
 
-from .._inherited_settings import inherited_run_settings
+from .._inherited_settings import inherited_request_settings, nested_run_settings
 from .._judge import (
     JudgeAnswer,
     SerializableToolSelector,
@@ -110,7 +110,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
 
     Inside a durable workflow or flow (Temporal, DBOS, Prefect) each review is a durable
     operation, addressed by the capability's `id`, so a reviewer on a durable-capable agent needs
-    an explicit one, and an explicit `model`: `ApprovalReviewer(model, ..., id='shell-reviewer')`.
+    an explicit one: `ApprovalReviewer(..., id='shell-reviewer')`.
 
     ```python
     from pydantic_ai import Agent, DeferredToolRequests
@@ -135,7 +135,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
     `None` uses a small model of the run's provider, picked by `cheap_model`
     when each review runs; the run's own model when its provider has no small model in that table.
     The review keeps the run's data-handling settings, such as `openai_store=False`, as compaction does.
-    Under durable execution or on a realtime model, `cheap_model` can't pick one, so a model is required there.
+    A realtime model or a durable review that would inherit request headers needs an explicit model.
     """
 
     _: KW_ONLY
@@ -295,8 +295,6 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Reject a model-less reviewer where the run's model can't pick one, before any budget is spent."""
-        if self.model is None and ctx.durability.active:
-            raise UserError('Under durable execution, `ApprovalReviewer` needs an explicit `model`.')
         if self.model is None and not is_request_response_model(ctx.model):
             raise UserError(
                 'On a realtime or other non-request-response model, `ApprovalReviewer` needs an explicit `model`.'
@@ -308,7 +306,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         The review claims its request on the shared usage before the reviewer is awaited, so the
         run's `request_limit` bounds the reviews too; a claim the budget cannot fit is a failed
         review, and the call goes to the person. Everything that reads run state a durable worker
-        does not receive happens here, in orchestration context. Only the prompt crosses into `_ask`.
+        does not receive happens here, in orchestration context.
         """
         args = call.args_as_dict()
         prompt = tool_call_prompt(
@@ -318,8 +316,15 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             include_conversation=self.include_conversation,
             conversation_window=self.conversation_window,
         )
+        inherited = inherited_request_settings(ctx) if self.model is None else None
+        if inherited and ctx.durability.active and inherited.get('extra_headers'):
+            raise UserError(
+                'Under durable execution, `ApprovalReviewer` needs an explicit `model` to avoid recording request headers.'
+            )
         with judge_span(ctx, 'review tool approval', 'approval_reviewer', call, args) as span:
-            answer, confidence = await ask_claimed(ctx, span, 'approval_reviewer', lambda: self._ask(ctx, prompt))
+            answer, confidence = await ask_claimed(
+                ctx, span, 'approval_reviewer', lambda: self._ask(ctx, prompt, inherited)
+            )
             approved = answer == 'no' or (self.on_unsure == 'approve' and answer == 'unsure')
             review = ApprovalReview(
                 tool_name=call.tool_name,
@@ -335,7 +340,9 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             return review
 
     @durable_operation('review')
-    async def _ask(self, ctx: RunContext[AgentDepsT], prompt: str) -> tuple[JudgeAnswer | None, float | None]:
+    async def _ask(
+        self, ctx: RunContext[AgentDepsT], prompt: str, inherited_settings: dict[str, object] | None = None
+    ) -> tuple[JudgeAnswer | None, float | None]:
         """Ask the reviewing model, as a durable operation when the run is inside a workflow or flow.
 
         Checkpointing the review keeps a reviewed call's fate stable under replay: the recorded
@@ -345,7 +352,8 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         retrying the operation.
         """
         with second_model_prompt():
-            inherited = inherited_run_settings(ctx) if self.model is None else None
+            # Durable dispatch restores the run model from its ID, but not the run's settings or history.
+            inherited = nested_run_settings(inherited_settings) if self.model is None else None
             settings = merge_model_settings(inherited, self.model_settings)
             return await run_within(
                 self.timeout,

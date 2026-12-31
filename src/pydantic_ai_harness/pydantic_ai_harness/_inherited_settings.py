@@ -123,10 +123,15 @@ def nested_run_settings(inherited: Mapping[str, object] | None) -> ModelSettings
 
 def inherited_run_settings(ctx: RunContext[AgentDepsT]) -> ModelSettings:
     """The settings of a nested request a tool call makes on `ctx.model`."""
+    return nested_run_settings(inherited_request_settings(ctx))
+
+
+def inherited_request_settings(ctx: RunContext[AgentDepsT]) -> dict[str, object]:
+    """Select settings while the response history is still available to check the header destination."""
     inherited = inherit_run_model_settings(ctx.model_settings) or {}
     if 'extra_headers' in inherited and not _settings_are_for_model(ctx):
         del inherited['extra_headers']
-    return nested_run_settings(inherited)
+    return inherited
 
 
 def _settings_are_for_model(ctx: RunContext[AgentDepsT]) -> bool:
